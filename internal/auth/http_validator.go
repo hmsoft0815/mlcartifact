@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,12 +28,13 @@ type HTTPValidatorConfig struct {
 	// (e.g. "apikey: <supabase-anon-key>").
 	ExtraHeaders map[string]string
 
-	// ServiceName is an optional required service name (e.g. "mlcartifact") verified
-	// against JSON claims (such as Supabase app_metadata.services).
+	// ServiceName is the service a JSON UserInfo response (Supabase, OIDC) must list
+	// in app_metadata.services; a user without it is rejected. Empty disables the
+	// check. Header-based forward-auth endpoints (mlcauth) decide this themselves.
 	ServiceName string
 
 	// CacheTTL defines how long a successful token validation is cached in memory.
-	// Defaults to 60 seconds. Set to 0 to disable caching.
+	// Zero or negative values fall back to 60 seconds.
 	CacheTTL time.Duration
 
 	// Client is the HTTP client used to perform validation requests.
@@ -55,6 +57,7 @@ type HTTPTokenValidator struct {
 	cacheTTL     time.Duration
 	client       *http.Client
 	cache        sync.Map // string (sha256 hex) -> cachedAuthEntry
+	lastSweep    atomic.Int64
 }
 
 // NewHTTPTokenValidator initializes a new HTTPTokenValidator.
@@ -125,83 +128,113 @@ func (v *HTTPTokenValidator) ValidateToken(ctx context.Context, token string) (*
 		return nil, fmt.Errorf("auth endpoint returned unexpected status: %d", resp.StatusCode)
 	}
 
-	// 5. Dual-Mode Identity Extraction
-	identity := &AuthIdentity{}
-
-	// --- Mode A: Header-based (mlcauth / Traefik / Caddy forward-auth) ---
-	if uid := resp.Header.Get("X-User-ID"); uid != "" {
-		identity.UserID = uid
-	} else if sub := resp.Header.Get("X-Auth-Subject"); sub != "" {
-		identity.UserID = sub
-	}
-
-	if email := resp.Header.Get("X-User-Email"); email != "" {
-		identity.Email = email
-	}
-	if tenant := resp.Header.Get("X-User-Tenant"); tenant != "" {
-		identity.TenantID = tenant
-	}
-	if role := resp.Header.Get("X-User-Role"); role != "" {
-		identity.Roles = []string{role}
-	}
-
-	// --- Mode B: JSON-based (Supabase / OAuth2 UserInfo) ---
-	// If UserID was not in the headers, inspect the JSON response body.
-	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20)) // 1 MB limit
-	if err == nil && len(bodyBytes) > 0 {
-		var doc struct {
-			ID          string `json:"id"`
-			Sub         string `json:"sub"`
-			Email       string `json:"email"`
-			Role        string `json:"role"`
-			AppMetadata struct {
-				Services []string `json:"services"`
-				Roles    []string `json:"roles"`
-			} `json:"app_metadata"`
-		}
-
-		if err := json.Unmarshal(bodyBytes, &doc); err == nil {
-			if identity.UserID == "" {
-				if doc.ID != "" {
-					identity.UserID = doc.ID
-				} else if doc.Sub != "" {
-					identity.UserID = doc.Sub
-				}
-			}
-			if identity.Email == "" && doc.Email != "" {
-				identity.Email = doc.Email
-			}
-			if len(identity.Roles) == 0 && doc.Role != "" {
-				identity.Roles = append(identity.Roles, doc.Role)
-			}
-			identity.Roles = append(identity.Roles, doc.AppMetadata.Roles...)
-			identity.Services = append(identity.Services, doc.AppMetadata.Services...)
-
-			// If a specific serviceName is required, verify permission
-			if v.serviceName != "" && len(doc.AppMetadata.Services) > 0 {
-				hasService := false
-				for _, s := range doc.AppMetadata.Services {
-					if strings.EqualFold(s, v.serviceName) {
-						hasService = true
-						break
-					}
-				}
-				if !hasService {
-					return nil, ErrForbidden
-				}
-			}
-		}
+	// 5. Identity extraction: header mode first, JSON body as fallback
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20)) // 1 MB limit
+	identity, err := v.identityFromResponse(resp.Header, bodyBytes)
+	if err != nil {
+		return nil, err
 	}
 
 	// 6. Cache and return
-	if v.cacheTTL > 0 {
-		v.cache.Store(cacheKey, cachedAuthEntry{
-			identity:  identity,
-			expiresAt: time.Now().Add(v.cacheTTL),
-		})
-	}
+	v.sweepExpired()
+	v.cache.Store(cacheKey, cachedAuthEntry{
+		identity:  identity,
+		expiresAt: time.Now().Add(v.cacheTTL),
+	})
 
 	return identity, nil
+}
+
+// identityFromResponse builds the caller identity from a 200 response.
+//
+// Mode A (forward-auth: mlcauth, Traefik, Caddy): the identity is in response
+// headers and the endpoint has already decided on service access.
+//
+// Mode B (UserInfo: Supabase, OAuth2): the identity is in the JSON body, and a
+// configured service name must be listed in app_metadata.services.
+//
+// A response that names no user is rejected: without a verified user ID the
+// caller could pick any user scope.
+func (v *HTTPTokenValidator) identityFromResponse(header http.Header, body []byte) (*AuthIdentity, error) {
+	identity := &AuthIdentity{
+		UserID:   firstNonEmpty(header.Get("X-User-ID"), header.Get("X-Auth-Subject")),
+		Email:    header.Get("X-User-Email"),
+		TenantID: header.Get("X-User-Tenant"),
+	}
+	if role := header.Get("X-User-Role"); role != "" {
+		identity.Roles = []string{role}
+	}
+	headerMode := identity.UserID != ""
+
+	var doc userInfoDoc
+	if len(body) > 0 && json.Unmarshal(body, &doc) == nil {
+		if identity.UserID == "" {
+			identity.UserID = firstNonEmpty(doc.ID, doc.Sub)
+		}
+		if identity.Email == "" {
+			identity.Email = doc.Email
+		}
+		if len(identity.Roles) == 0 && doc.Role != "" {
+			identity.Roles = append(identity.Roles, doc.Role)
+		}
+		identity.Roles = append(identity.Roles, doc.AppMetadata.Roles...)
+		identity.Services = append(identity.Services, doc.AppMetadata.Services...)
+	}
+
+	if identity.UserID == "" {
+		return nil, fmt.Errorf("%w: auth endpoint returned no user id", ErrUnauthenticated)
+	}
+	if !headerMode && v.serviceName != "" && !containsFold(identity.Services, v.serviceName) {
+		return nil, ErrForbidden
+	}
+	return identity, nil
+}
+
+// userInfoDoc is the part of a UserInfo response (Supabase /auth/v1/user,
+// OIDC) the validator reads.
+type userInfoDoc struct {
+	ID          string `json:"id"`
+	Sub         string `json:"sub"`
+	Email       string `json:"email"`
+	Role        string `json:"role"`
+	AppMetadata struct {
+		Services []string `json:"services"`
+		Roles    []string `json:"roles"`
+	} `json:"app_metadata"`
+}
+
+// sweepExpired drops expired cache entries, at most once per TTL, so tokens
+// that are never presented again do not accumulate.
+func (v *HTTPTokenValidator) sweepExpired() {
+	now := time.Now()
+	last := v.lastSweep.Load()
+	if now.UnixNano()-last < int64(v.cacheTTL) || !v.lastSweep.CompareAndSwap(last, now.UnixNano()) {
+		return
+	}
+	v.cache.Range(func(key, val any) bool {
+		if now.After(val.(cachedAuthEntry).expiresAt) {
+			v.cache.Delete(key)
+		}
+		return true
+	})
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, s := range values {
+		if s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func containsFold(list []string, want string) bool {
+	for _, s := range list {
+		if strings.EqualFold(s, want) {
+			return true
+		}
+	}
+	return false
 }
 
 func hashToken(token string) string {

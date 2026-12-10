@@ -1,9 +1,14 @@
 services:
   mlcartifact:
     build: .
+    # Published on the host's loopback only. The traffic is not encrypted: put a
+    # TLS-terminating reverse proxy in front before opening it to a network.
     ports:
-      - "8080:8080"
-      - "9590:9590"
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:9590:9590"
+    environment:
+      # Required. Clients send it as "Authorization: Bearer <token>".
+      ARTIFACT_GRPC_TOKEN: ${ARTIFACT_GRPC_TOKEN:?set ARTIFACT_GRPC_TOKEN to a long random value}
     volumes:
       - artifacts-data:/app/data
     restart: always

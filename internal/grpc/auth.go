@@ -35,6 +35,25 @@ func IsLoopback(addr string) bool {
 	return ip.IsLoopback()
 }
 
+// forwardingHeaders are set by reverse proxies when they relay a request.
+var forwardingHeaders = []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-Ip"}
+
+// IsLocalRequest reports whether a request may use the localhost bypass: its
+// peer is a loopback address and no reverse proxy relayed it. A proxy on the
+// same host connects from 127.0.0.1 on behalf of remote clients, so a relayed
+// request must authenticate like any remote one.
+func IsLocalRequest(peerAddr string, header http.Header) bool {
+	if !IsLoopback(peerAddr) {
+		return false
+	}
+	for _, h := range forwardingHeaders {
+		if header.Get(h) != "" {
+			return false
+		}
+	}
+	return true
+}
+
 // ExtractToken extracts a bearer or API token from HTTP request headers.
 func ExtractToken(header http.Header) string {
 	auth := header.Get("Authorization")
@@ -143,8 +162,7 @@ func NewAuthInterceptorWithValidator(validator auth.TokenValidator, opts ...Auth
 				)
 			}
 
-			peerAddr := req.Peer().Addr
-			isLocal := IsLoopback(peerAddr)
+			isLocal := IsLocalRequest(req.Peer().Addr, req.Header())
 
 			// 2. Localhost bypass if not configured to require token
 			if isLocal && !cfg.requireTokenLocalhost {
@@ -208,8 +226,7 @@ func HTTPAuthMiddlewareWithValidator(validator auth.TokenValidator, requireLocal
 				return
 			}
 
-			peerAddr := r.RemoteAddr
-			isLocal := IsLoopback(peerAddr)
+			isLocal := IsLocalRequest(r.RemoteAddr, r.Header)
 
 			// 2. Localhost bypass if not requiring token locally
 			if isLocal && !requireLocalhost {

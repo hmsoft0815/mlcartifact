@@ -11,6 +11,7 @@ import (
 	"github.com/hmsoft0815/mlcartifact/proto/protoconnect"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http2"
 )
 
 type mockArtifactClient struct {
@@ -94,3 +95,12 @@ func TestClientAuthHeaderFromEnv(t *testing.T) {
 	assert.Equal(t, "Bearer env-secret-token", capturedAuth)
 }
 
+
+// The h2c transport never encrypts; an https address must get a TLS transport
+// so the bearer token is not sent in cleartext.
+func TestDefaultHTTPClient_TLSForHTTPS(t *testing.T) {
+	_, plain := defaultHTTPClient(false).Transport.(*http2.Transport)
+	assert.True(t, plain, "http:// uses h2c")
+	_, tls := defaultHTTPClient(true).Transport.(*http.Transport)
+	assert.True(t, tls, "https:// uses the TLS transport")
+}

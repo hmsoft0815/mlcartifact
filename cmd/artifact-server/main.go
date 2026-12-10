@@ -93,6 +93,18 @@ func limitBody(next http.Handler) http.Handler {
 	})
 }
 
+// newHTTPServer returns a server that drops clients which do not finish their
+// request headers. There is no write timeout: SSE and streamed responses stay
+// open for as long as the session lasts.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+}
+
 func main() {
 	defaultGrpcAddr := os.Getenv("ARTIFACT_GRPC_ADDR")
 	if defaultGrpcAddr == "" {
@@ -235,6 +247,9 @@ func main() {
 		mux := http.NewServeMux()
 		path, handler := protoconnect.NewArtifactServiceHandler(
 			grpc.NewConnectServer(store),
+			// The interceptor runs after the message is decoded, so the size
+			// limit is what protects against oversized unauthenticated requests.
+			connect.WithReadMaxBytes(maxRequestBytes),
 			connect.WithInterceptors(grpc.NewAuthInterceptorWithValidator(
 				validator,
 				grpc.WithRequireTokenLocalhost(*requireTokenLocalhost),
@@ -280,7 +295,7 @@ func main() {
 		}
 
 		// We use h2c to support gRPC/HTTP2 without TLS
-		if err := http.ListenAndServe(resolvedGrpcAddr, h2c.NewHandler(serverHandler, &http2.Server{})); err != nil {
+		if err := newHTTPServer(resolvedGrpcAddr, h2c.NewHandler(serverHandler, &http2.Server{})).ListenAndServe(); err != nil {
 			slog.Error("Connect/gRPC server failed", "err", err)
 		}
 	}()
@@ -314,8 +329,12 @@ func main() {
 					scheme = "https"
 				}
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = fmt.Fprintf(w, `{"resource":"%s://%s/mcp","bearer_methods_supported":["header"],"resource_name":"mlcartifact MCP","resource_documentation":"https://mlcgo.eu/products/mlcartifact/"}`,
-					scheme, r.Host)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"resource":                 scheme + "://" + r.Host + "/mcp",
+					"bearer_methods_supported": []string{"header"},
+					"resource_name":            "mlcartifact MCP",
+					"resource_documentation":   "https://mlcgo.eu/products/mlcartifact/",
+				})
 			}
 			mux.HandleFunc("/.well-known/oauth-protected-resource", prm)
 			mux.HandleFunc("/.well-known/oauth-protected-resource/mcp", prm)
@@ -333,7 +352,7 @@ func main() {
 			"sse", "/sse",
 			"name", name,
 		)
-		if err := http.ListenAndServe(resolvedAddr, mux); err != nil {
+		if err := newHTTPServer(resolvedAddr, mux).ListenAndServe(); err != nil {
 			slog.Error("http server failed", "err", err)
 			os.Exit(1)
 		}

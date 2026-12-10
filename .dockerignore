@@ -17,3 +17,13 @@ __pycache__/
 # Configuration
 .env
 .github/
+
+# Not needed for the build; keeps private docs and local config out of the context
+.mlcai/
+mlcprodweb/
+.mcp.json
+cbm.yaml
+/artifact-server
+**/node_modules/
+**/dist/
+client-rust/target/

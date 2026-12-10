@@ -1,16 +1,16 @@
 module github.com/hmsoft0815/mlcartifact
 
-go 1.25.0
+go 1.26.0
 
-toolchain go1.25.13
+toolchain go1.27.5
 
 require (
-	connectrpc.com/connect v1.21.0
-	github.com/modelcontextprotocol/go-sdk v1.8.0
+	connectrpc.com/connect v1.21.1
+	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/rs/cors v1.11.1
 	github.com/stretchr/testify v1.12.1
-	golang.org/x/net v0.58.0
-	google.golang.org/grpc v1.84.0
+	golang.org/x/net v0.65.0
+	google.golang.org/grpc v1.85.1
 	google.golang.org/protobuf v1.36.12
 )
 
@@ -21,9 +21,9 @@ require (
 	github.com/yosida95/uritemplate/v3 v3.0.2 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	golang.org/x/oauth2 v0.36.0 // indirect
-	golang.org/x/sync v0.22.0 // indirect
-	golang.org/x/sys v0.47.0 // indirect
-	golang.org/x/text v0.41.0 // indirect
+	golang.org/x/sync v0.25.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20260706201446-f0a921348800 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20260817212433-ac3dfec99bb1 // indirect
 )

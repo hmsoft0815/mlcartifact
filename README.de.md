@@ -241,7 +241,7 @@ Globale Optionen:
 | `-grpc-token` | _(leer)_ | Statisches Authentifizierungs-Token für Remote-Zugriff. Kann auch per `ARTIFACT_GRPC_TOKEN` gesetzt werden. |
 | `-auth-endpoint` | _(leer)_ | Optionale HTTP-URL für Forward-Auth / Token-Validierung (z. B. `mlcauth` oder Supabase). Kann auch per `ARTIFACT_AUTH_ENDPOINT` gesetzt werden. |
 | `-auth-header` | _(leer)_ | Optionale kommagetrennte Header für den Auth-Endpunkt (z. B. `apikey:xxx`). Kann auch per `ARTIFACT_AUTH_HEADERS` gesetzt werden. |
-| `-auth-service-name` | `mlcartifact` | Optional erforderlicher Servicename in Claims/Berechtigungen. Kann auch per `ARTIFACT_AUTH_SERVICE_NAME` gesetzt werden. |
+| `-auth-service-name` | `mlcartifact` | Servicename, den eine JSON-UserInfo-Antwort (Supabase) in `app_metadata.services` enthalten muss; leer schaltet die Prüfung ab. Kann auch per `ARTIFACT_AUTH_SERVICE_NAME` gesetzt werden. |
 | `-auth-cache-ttl` | `60s` | Cache-Dauer für validierte Tokens im Arbeitsspeicher. Kann auch per `ARTIFACT_AUTH_CACHE_TTL` gesetzt werden. |
 | `-require-token-localhost` | `false` | Token-Pflicht auch für Localhost / Loopback-Verbindungen (Standard: false, Localhost verbindet ohne Token). |
 | `-cors-origins` | _(leer)_ | Kommagetrennte Liste erlaubter Browser-CORS-Origins (Standard: keine / alle Cross-Origin-Browser-Anfragen abgewiesen). |
@@ -272,6 +272,9 @@ Globale Optionen:
 - **Localhost ohne Token (Zero-Config)**: Verbindungen von Loopback-Adressen (`127.0.0.1`, `::1`) erfordern standardmäßig **kein** Authentifizierungs-Token. Der Server kann lokal ohne Zusatzaufwand gestartet und von CLI oder SDKs genutzt werden.
 - **Remote-Zugriff (Authentifizierungspflicht)**: Sobald der Server auf externen Schnittstellen lauscht (z. B. `0.0.0.0` oder eine Netzwerk-IP), wird unautorisierter Remote-Zugriff verweigert. Ein Token oder ein Auth-Endpunkt muss via `-grpc-token` bzw. `-auth-endpoint` konfiguriert sein.
 - **Token-Pflicht für Localhost erzwingen**: Um ein Token auch bei Loopback-Verbindungen zu verlangen (z. B. auf geteilten Multi-User-Rechnern), wird `-require-token-localhost` übergeben oder `ARTIFACT_REQUIRE_TOKEN_LOCALHOST=true` gesetzt.
+- **Hinter einem Reverse-Proxy**: Ein Proxy auf demselben Rechner verbindet sich von `127.0.0.1`. Anfragen mit `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` oder `X-Real-IP` gelten deshalb nie als lokal und müssen ein Token senden. Setzt der Proxy keinen dieser Header, den Server mit `-require-token-localhost` starten.
+- **Transportverschlüsselung**: Der Server spricht unverschlüsseltes HTTP (h2c). Für Zugriff über ein Netzwerk TLS in einem Reverse-Proxy terminieren und in den Clients `https://`-Adressen verwenden.
+- **Dateirechte**: Artefakte werden mit Modus `0600` in Verzeichnissen mit Modus `0700` abgelegt und sind nur für das Konto lesbar, unter dem der Server läuft.
 - **CORS-Schutz**: Browser-übergreifende Anfragen (Cross-Origin) sind standardmäßig gesperrt. Erlaubte Origins können mit `-cors-origins "https://example.com"` freigegeben werden.
 
 ### Pluggable Token-Validierung (mlcauth & Supabase)
@@ -294,7 +297,7 @@ artifact-server -addr 0.0.0.0:8082 -grpc-addr 0.0.0.0:9590 \
   -auth-header "apikey:<SUPABASE_ANON_KEY>" \
   -auth-service-name "mlcartifact"
 ```
-Die Benutzer-ID wird aus der JSON-Antwort (`id`/`sub`) extrahiert und `app_metadata.services` auf die Freischaltung des konfigurierten Servicenamens überprüft.
+Die Benutzer-ID wird aus der JSON-Antwort (`id`/`sub`) extrahiert, und `app_metadata.services` muss den konfigurierten Servicenamen enthalten. Ein Benutzer ohne diesen Eintrag wird mit `403` abgewiesen; eine bloße Registrierung gewährt also keinen Zugriff. Mit `-auth-service-name ""` wird jeder gültige Benutzer des Projekts akzeptiert.
 
 ### Token in den Clients verwenden
 

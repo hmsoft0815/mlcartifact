@@ -101,22 +101,14 @@ func NewClientWithAddr(addr string, opts ...ClientOption) (*Client, error) {
 		opt(settings)
 	}
 
-	if settings.httpClient == nil {
-		// Default client with H2C support for cleartext HTTP/2
-		settings.httpClient = &http.Client{
-			Transport: &http2.Transport{
-				AllowHTTP: true,
-				DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-					return (&net.Dialer{}).DialContext(ctx, network, addr)
-				},
-			},
-		}
-	}
-
 	// Ensure addr has a scheme for Connect
 	baseURL := addr
 	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
 		baseURL = "http://" + baseURL
+	}
+
+	if settings.httpClient == nil {
+		settings.httpClient = defaultHTTPClient(strings.HasPrefix(baseURL, "https://"))
 	}
 
 	var clientOpts []connect.ClientOption
@@ -137,6 +129,27 @@ func NewClientWithAddr(addr string, opts ...ClientOption) (*Client, error) {
 		httpClient: settings.httpClient,
 		cli:        protoconnect.NewArtifactServiceClient(settings.httpClient, baseURL, clientOpts...),
 	}, nil
+}
+
+// defaultHTTPClient returns the transport for a server URL: regular TLS for
+// https, cleartext HTTP/2 (h2c) for http. The h2c transport dials without TLS
+// whatever the URL says, so it must never be used for an https address: the
+// bearer token would cross the network unencrypted.
+func defaultHTTPClient(useTLS bool) *http.Client {
+	if useTLS {
+		return &http.Client{Transport: &http.Transport{
+			Proxy:             http.ProxyFromEnvironment,
+			ForceAttemptHTTP2: true,
+		}}
+	}
+	return &http.Client{
+		Transport: &http2.Transport{
+			AllowHTTP: true,
+			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, addr)
+			},
+		},
+	}
 }
 
 // NewClientWithService creates a client wrapping an existing service implementation.

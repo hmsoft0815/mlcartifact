@@ -449,3 +449,45 @@ func TestHTTPAuthMiddleware_PluggableValidator(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, rec2.Code)
 }
 
+
+// A reverse proxy on the same host connects from loopback on behalf of remote
+// clients. Relayed requests must not get the localhost bypass.
+func TestHTTPAuthMiddleware_ProxiedRequestIsNotLocal(t *testing.T) {
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	handler := HTTPAuthMiddleware("secret", false, nil)(next)
+
+	tests := []struct {
+		name   string
+		header string
+		token  string
+		want   int
+	}{
+		{"direct loopback", "", "", http.StatusOK},
+		{"X-Forwarded-For", "X-Forwarded-For", "", http.StatusUnauthorized},
+		{"Forwarded", "Forwarded", "", http.StatusUnauthorized},
+		{"X-Real-IP", "X-Real-IP", "", http.StatusUnauthorized},
+		{"X-Forwarded-Host", "X-Forwarded-Host", "", http.StatusUnauthorized},
+		{"proxied with token", "X-Forwarded-For", "secret", http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+			req.RemoteAddr = "127.0.0.1:54321"
+			if tt.header != "" {
+				req.Header.Set(tt.header, "203.0.113.7")
+			}
+			if tt.token != "" {
+				req.Header.Set("Authorization", "Bearer "+tt.token)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			assert.Equal(t, tt.want, rec.Code)
+		})
+	}
+}
+
+func TestIsLocalRequest(t *testing.T) {
+	assert.True(t, IsLocalRequest("127.0.0.1:1", http.Header{}))
+	assert.False(t, IsLocalRequest("192.168.1.5:1", http.Header{}))
+	assert.False(t, IsLocalRequest("[::1]:1", http.Header{"X-Forwarded-For": {"203.0.113.7"}}))
+}

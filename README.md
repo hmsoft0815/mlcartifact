@@ -242,7 +242,7 @@ Global options:
 | `-grpc-token` | _(empty)_ | Static authentication token required for remote access. Can also be set via `ARTIFACT_GRPC_TOKEN`. |
 | `-auth-endpoint` | _(empty)_ | Optional HTTP URL for Forward-Auth / token validation (e.g. `mlcauth` or Supabase). Can also be set via `ARTIFACT_AUTH_ENDPOINT`. |
 | `-auth-header` | _(empty)_ | Optional comma-separated headers for auth-endpoint (e.g. `apikey:xxx`). Can also be set via `ARTIFACT_AUTH_HEADERS`. |
-| `-auth-service-name` | `mlcartifact` | Optional required service name in user claims/services. Can also be set via `ARTIFACT_AUTH_SERVICE_NAME`. |
+| `-auth-service-name` | `mlcartifact` | Service name a JSON UserInfo response (Supabase) must list in `app_metadata.services`; empty disables the check. Can also be set via `ARTIFACT_AUTH_SERVICE_NAME`. |
 | `-auth-cache-ttl` | `60s` | In-memory token validation cache duration. Can also be set via `ARTIFACT_AUTH_CACHE_TTL`. |
 | `-require-token-localhost` | `false` | Require authentication token even for localhost / loopback connections (default: false, localhost connects without token). |
 | `-cors-origins` | _(empty)_ | Comma-separated list of allowed browser CORS origins (default: none / all cross-origin browser requests denied). |
@@ -273,6 +273,9 @@ Global options:
 - **Localhost by default (Zero Config)**: Connections originating from loopback addresses (`127.0.0.1`, `::1`) do **not** require an authentication token by default. You can run the server locally and connect immediately with CLI or SDKs.
 - **Remote Access (Authentication Required)**: If the server listens on a non-loopback interface (e.g. `0.0.0.0` or a public IP), the server **requires** authentication for all remote requests via either `-grpc-token` or `-auth-endpoint`.
 - **Enforcing Token on Localhost**: To require a token even for loopback connections (e.g. on shared developer machines), pass `-require-token-localhost` or set `ARTIFACT_REQUIRE_TOKEN_LOCALHOST=true`.
+- **Behind a Reverse Proxy**: A proxy on the same host connects from `127.0.0.1`. Requests that carry `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` are therefore never treated as local and must send a token. If your proxy sets none of these headers, start the server with `-require-token-localhost`.
+- **Transport Encryption**: The server speaks plain HTTP (h2c). For access over a network, terminate TLS in a reverse proxy and use `https://` addresses in the clients.
+- **File Permissions**: Artifacts are stored with mode `0600` in directories with mode `0700`, readable only by the account running the server.
 - **CORS Protection**: Cross-origin browser requests are blocked by default. Specific allowed origins can be configured with `-cors-origins "https://example.com"`.
 
 ### Pluggable Token Validation (mlcauth & Supabase)
@@ -295,7 +298,7 @@ artifact-server -addr 0.0.0.0:8082 -grpc-addr 0.0.0.0:9590 \
   -auth-header "apikey:<SUPABASE_ANON_KEY>" \
   -auth-service-name "mlcartifact"
 ```
-The user ID is extracted from the JSON response (`id`/`sub`), and `app_metadata.services` is checked for the specified service name.
+The user ID is extracted from the JSON response (`id`/`sub`), and `app_metadata.services` must list the specified service name. A user without that entry is rejected with `403`, so signing up alone grants no access. Pass `-auth-service-name ""` to accept every valid user of the project.
 
 ### Configuring Tokens in Clients
 

@@ -23,41 +23,45 @@ func NormalizePath(p string) string {
 }
 
 // rebuildIndex scans the BaseDir and populates the in-memory VFS index.
+// The scope of an entry is the directory its sidecar lies in, never a field
+// read from a file: artifact content is client-controlled.
 func (s *Store) rebuildIndex() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Clear existing index
 	s.index = make(map[string]map[string]string)
+	s.indexDir("", filepath.Join(s.BaseDir, "global"))
 
-	_ = filepath.Walk(s.BaseDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() || !strings.HasSuffix(path, ".json") {
-			return nil
+	usersDir := filepath.Join(s.BaseDir, "users")
+	users, _ := os.ReadDir(usersDir)
+	for _, u := range users {
+		if u.IsDir() && ValidateUserID(u.Name()) == nil {
+			s.indexDir(u.Name(), filepath.Join(usersDir, u.Name()))
 		}
+	}
+}
 
-		data, err := os.ReadFile(path)
+// indexDir adds the virtual paths of all artifacts in dir to the index of
+// userID. The caller holds s.mu.
+func (s *Store) indexDir(userID, dir string) {
+	files, _ := os.ReadDir(dir)
+	for _, f := range files {
+		if f.IsDir() || !isMetaFile(dir, f.Name()) {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, f.Name()))
 		if err != nil {
-			return nil
+			continue
 		}
-
 		var meta ArtifactMetadata
-		if err := json.Unmarshal(data, &meta); err == nil {
-			if meta.VirtualPath != "" {
-				uID := meta.UserID
-				if uID != "" && ValidateUserID(uID) != nil {
-					return nil
-				}
-				if uID == "" {
-					uID = "global"
-				}
-				if s.index[uID] == nil {
-					s.index[uID] = make(map[string]string)
-				}
-				s.index[uID][meta.VirtualPath] = meta.ID
-			}
+		if json.Unmarshal(data, &meta) != nil || meta.VirtualPath == "" {
+			continue
 		}
-		return nil
-	})
+		if s.index[userID] == nil {
+			s.index[userID] = make(map[string]string)
+		}
+		s.index[userID][meta.VirtualPath] = meta.ID
+	}
 }
 
 // ListVFS handles hierarchical directory listing using the in-memory index.
@@ -66,18 +70,13 @@ func (s *Store) ListVFS(userID string, dirPath string, limit, offset int) ([]*Ar
 		return nil, err
 	}
 
-	uID := userID
-	if uID == "" {
-		uID = "global"
-	}
-
 	dir := NormalizePath(dirPath)
 	if !strings.HasSuffix(dir, "/") {
 		dir += "/"
 	}
 
 	s.mu.RLock()
-	userIdx, ok := s.index[uID]
+	userIdx, ok := s.index[userID]
 	if !ok {
 		s.mu.RUnlock()
 		return []*ArtifactMetadata{}, nil
@@ -153,13 +152,8 @@ func (s *Store) Find(userID string, pattern string) ([]*ArtifactMetadata, error)
 		return nil, err
 	}
 
-	uID := userID
-	if uID == "" {
-		uID = "global"
-	}
-
 	s.mu.RLock()
-	userIdx, ok := s.index[uID]
+	userIdx, ok := s.index[userID]
 	if !ok {
 		s.mu.RUnlock()
 		return []*ArtifactMetadata{}, nil

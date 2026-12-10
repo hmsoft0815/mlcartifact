@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -30,18 +31,27 @@ type ArtifactMetadata struct {
 	MimeType    string                 `json:"mime_type"`              // Detected or provided MIME type
 	Description string                 `json:"description,omitempty"`
 	Source      string                 `json:"source,omitempty"`
-	UserID      string                 `json:"user_id,omitempty"`     // Optional owner of the artifact
+	UserID      string                 `json:"user_id,omitempty"` // Optional owner of the artifact
 	CreatedAt   time.Time              `json:"created_at"`
-	ExpiresAt   time.Time              `json:"expires_at"`            // Scheduled deletion time
-	SizeBytes   int64                  `json:"size_bytes,omitempty"`  // Size in bytes
-	Metadata    map[string]interface{} `json:"metadata,omitempty"`    // Arbitrary custom metadata
+	ExpiresAt   time.Time              `json:"expires_at"`           // Scheduled deletion time
+	SizeBytes   int64                  `json:"size_bytes,omitempty"` // Size in bytes
+	Metadata    map[string]interface{} `json:"metadata,omitempty"`   // Arbitrary custom metadata
 }
+
+const (
+	// metaSuffix is appended to a data file's name to form its metadata sidecar.
+	metaSuffix = ".json"
+	// Artifacts are private to the account running the server.
+	dirPerm  os.FileMode = 0o700
+	filePerm os.FileMode = 0o600
+)
 
 // Store handles the persistence of artifacts on the local filesystem.
 type Store struct {
 	BaseDir string // Root directory where all artifacts and users are stored
 	mu      sync.RWMutex
-	// Index map[userID]map[virtualPath]artifactID
+	// index maps userID -> virtualPath -> artifactID. The global scope has the
+	// key "", which no user ID can collide with.
 	index map[string]map[string]string
 }
 
@@ -69,7 +79,7 @@ func (s *Store) Write(filename string, content []byte, mimeType string, expiresH
 	if description != "" && !utf8Valid(description) {
 		return nil, fmt.Errorf("description contains invalid UTF-8 characters")
 	}
-	if err := os.MkdirAll(s.BaseDir, 0755); err != nil {
+	if err := os.MkdirAll(s.BaseDir, dirPerm); err != nil {
 		return nil, fmt.Errorf("failed to create base directory: %w", err)
 	}
 
@@ -78,7 +88,7 @@ func (s *Store) Write(filename string, content []byte, mimeType string, expiresH
 		return nil, err
 	}
 
-	if err := os.MkdirAll(prefixDir, 0755); err != nil {
+	if err := os.MkdirAll(prefixDir, dirPerm); err != nil {
 		return nil, fmt.Errorf("failed to create prefix directory: %w", err)
 	}
 
@@ -94,7 +104,7 @@ func (s *Store) Write(filename string, content []byte, mimeType string, expiresH
 	}
 	storageName := fmt.Sprintf("%s_%s", id, safeFilename)
 	fullPath := filepath.Join(prefixDir, storageName)
-	metaPath := fullPath + ".json"
+	metaPath := fullPath + metaSuffix
 
 	relFile, err := filepath.Rel(prefixDir, fullPath)
 	if err != nil || relFile == "." || relFile == ".." || strings.HasPrefix(relFile, ".."+string(filepath.Separator)) {
@@ -113,7 +123,7 @@ func (s *Store) Write(filename string, content []byte, mimeType string, expiresH
 	}
 
 	// 6. Write file
-	if err := os.WriteFile(fullPath, content, 0644); err != nil {
+	if err := os.WriteFile(fullPath, content, filePerm); err != nil {
 		return nil, fmt.Errorf("failed to write data: %w", err)
 	}
 
@@ -138,21 +148,17 @@ func (s *Store) Write(filename string, content []byte, mimeType string, expiresH
 	}
 
 	metaBytes, _ := json.MarshalIndent(meta, "", "  ")
-	if err := os.WriteFile(metaPath, metaBytes, 0644); err != nil {
+	if err := os.WriteFile(metaPath, metaBytes, filePerm); err != nil {
 		return nil, fmt.Errorf("failed to write metadata: %w", err)
 	}
 
 	// 8. Update index
 	if vPath != "" {
 		s.mu.Lock()
-		uID := userID
-		if uID == "" {
-			uID = "global"
+		if s.index[userID] == nil {
+			s.index[userID] = make(map[string]string)
 		}
-		if s.index[uID] == nil {
-			s.index[uID] = make(map[string]string)
-		}
-		s.index[uID][vPath] = id
+		s.index[userID][vPath] = id
 		s.mu.Unlock()
 	}
 
@@ -166,96 +172,97 @@ func (s *Store) Read(idOrPath string, userID string) ([]byte, *ArtifactMetadata,
 		return nil, nil, err
 	}
 
-	uID := userID
-	if uID == "" {
-		uID = "global"
-	}
-
-	lookupID := idOrPath
-
-	// 1. Try VFS index if it looks like a path
-	if strings.HasPrefix(idOrPath, "/") {
-		s.mu.RLock()
-		if userIdx, ok := s.index[uID]; ok {
-			p := NormalizePath(idOrPath)
-			if id, exists := userIdx[p]; exists {
-				lookupID = id
-			}
-		}
-		s.mu.RUnlock()
-	}
+	lookupID, _ := s.resolveLookup(idOrPath, userID)
 
 	prefixDir, err := s.userDir(userID)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	// Find the file. ID is prefix of storage name: {id}_{filename}
-	files, err := os.ReadDir(prefixDir)
+	fullPath, err := findArtifact(prefixDir, lookupID)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	data, err := os.ReadFile(fullPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil, ErrArtifactNotFound
 		}
-		return nil, nil, fmt.Errorf("failed to read storage directory: %w", err)
+		return nil, nil, fmt.Errorf("failed to read artifact data: %w", err)
 	}
 
+	metaData, err := os.ReadFile(fullPath + metaSuffix)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil, ErrArtifactNotFound
+		}
+		return nil, nil, fmt.Errorf("failed to read artifact metadata: %w", err)
+	}
+
+	var meta ArtifactMetadata
+	if err := json.Unmarshal(metaData, &meta); err != nil {
+		return nil, nil, fmt.Errorf("failed to parse artifact metadata: %w", err)
+	}
+	if meta.SizeBytes == 0 {
+		meta.SizeBytes = int64(len(data))
+	}
+
+	return data, &meta, nil
+}
+
+// resolveLookup maps a virtual path to its artifact ID through the VFS index.
+// Anything else (an ID, a filename, an unknown path) is returned unchanged with
+// an empty vPath.
+func (s *Store) resolveLookup(idOrPath, userID string) (lookupID, vPath string) {
+	if !strings.HasPrefix(idOrPath, "/") {
+		return idOrPath, ""
+	}
+	p := NormalizePath(idOrPath)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if id, ok := s.index[userID][p]; ok {
+		return id, p
+	}
+	return idOrPath, ""
+}
+
+// isMetaFile reports whether name is the metadata sidecar of an artifact in
+// dir. A sidecar is "<data file>.json" next to an existing data file; the
+// suffix alone proves nothing, because clients store JSON artifacts too.
+func isMetaFile(dir, name string) bool {
+	dataName, ok := strings.CutSuffix(name, metaSuffix)
+	if !ok {
+		return false
+	}
+	fi, err := os.Stat(filepath.Join(dir, dataName))
+	return err == nil && fi.Mode().IsRegular()
+}
+
+// findArtifact returns the path of the data file in dir whose ID or filename
+// equals lookupID. Storage names have the form {id}_{filename}.
+func findArtifact(dir, lookupID string) (string, error) {
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", ErrArtifactNotFound
+		}
+		return "", fmt.Errorf("failed to read storage directory: %w", err)
+	}
 	for _, f := range files {
-		// CRITICAL: We must NOT match the metadata file here when looking for content.
-		// Artifact files are named {id}_{filename}.
-		// Metadata files are named {id}_{filename}.json.
-		if f.IsDir() || strings.HasSuffix(f.Name(), ".json.json") {
+		if f.IsDir() {
 			continue
 		}
-
-		if strings.HasSuffix(f.Name(), ".json") {
-			// Check if this is a metadata file by looking for the artifact file
-			artifactName := strings.TrimSuffix(f.Name(), ".json")
-			if _, err := os.Stat(filepath.Join(prefixDir, artifactName)); err == nil {
-				// Artifact file exists, so THIS file is definitely metadata
-				continue
-			}
-		}
-
-		// Storage format is: {id}_{filename}
-		parts := strings.SplitN(f.Name(), "_", 2)
-		if len(parts) != 2 {
+		id, filename, ok := strings.Cut(f.Name(), "_")
+		if !ok || (id != lookupID && filename != lookupID) {
 			continue
 		}
-
-		isMatch := (parts[0] == lookupID) || (parts[1] == lookupID)
-		if isMatch {
-			fullPath := filepath.Join(prefixDir, f.Name())
-			metaPath := fullPath + ".json"
-
-			data, err := os.ReadFile(fullPath)
-			if err != nil {
-				if os.IsNotExist(err) {
-					return nil, nil, ErrArtifactNotFound
-				}
-				return nil, nil, fmt.Errorf("failed to read artifact data: %w", err)
-			}
-
-			metaData, err := os.ReadFile(metaPath)
-			if err != nil {
-				if os.IsNotExist(err) {
-					return nil, nil, ErrArtifactNotFound
-				}
-				return nil, nil, fmt.Errorf("failed to read artifact metadata: %w", err)
-			}
-
-			var meta ArtifactMetadata
-			if err := json.Unmarshal(metaData, &meta); err != nil {
-				return nil, nil, fmt.Errorf("failed to parse artifact metadata: %w", err)
-			}
-			if meta.SizeBytes == 0 {
-				meta.SizeBytes = int64(len(data))
-			}
-
-			return data, &meta, nil
+		if isMetaFile(dir, f.Name()) {
+			continue
 		}
+		return filepath.Join(dir, f.Name()), nil
 	}
-
-	return nil, nil, ErrArtifactNotFound
+	return "", ErrArtifactNotFound
 }
 
 // List returns artifacts for a specific user.
@@ -285,7 +292,7 @@ func (s *Store) List(userID string, limit, offset int, dirPath string) ([]*Artif
 
 	var results []*ArtifactMetadata
 	for _, f := range files {
-		if !f.IsDir() && strings.HasSuffix(f.Name(), ".json") {
+		if !f.IsDir() && isMetaFile(prefixDir, f.Name()) {
 			metaData, err := os.ReadFile(filepath.Join(prefixDir, f.Name()))
 			if err != nil {
 				continue
@@ -294,7 +301,7 @@ func (s *Store) List(userID string, limit, offset int, dirPath string) ([]*Artif
 			var meta ArtifactMetadata
 			if err := json.Unmarshal(metaData, &meta); err == nil {
 				if meta.SizeBytes == 0 {
-					dataPath := filepath.Join(prefixDir, strings.TrimSuffix(f.Name(), ".json"))
+					dataPath := filepath.Join(prefixDir, strings.TrimSuffix(f.Name(), metaSuffix))
 					if fi, err := os.Stat(dataPath); err == nil {
 						meta.SizeBytes = fi.Size()
 					}
@@ -391,15 +398,15 @@ func (s *Store) Patch(idOrPath string, userID string, patchContent []byte, lineS
 		return 0, ErrPathEscape
 	}
 
-	if err := os.WriteFile(fullPath, newContent, 0644); err != nil {
+	if err := os.WriteFile(fullPath, newContent, filePerm); err != nil {
 		return 0, fmt.Errorf("failed to update data: %w", err)
 	}
 
 	// Update metadata with new size
 	meta.SizeBytes = int64(len(newContent))
-	metaPath := fullPath + ".json"
+	metaPath := fullPath + metaSuffix
 	if metaBytes, err := json.MarshalIndent(meta, "", "  "); err == nil {
-		_ = os.WriteFile(metaPath, metaBytes, 0644)
+		_ = os.WriteFile(metaPath, metaBytes, filePerm)
 	}
 
 	return int64(len(newContent)), nil
@@ -412,95 +419,49 @@ func (s *Store) Delete(idOrPath string, userID string) (bool, error) {
 		return false, err
 	}
 
-	uID := userID
-	if uID == "" {
-		uID = "global"
-	}
-
-	lookupID := idOrPath
-	var vPath string
-
-	// 1. Try VFS index if it looks like a path
-	if strings.HasPrefix(idOrPath, "/") {
-		s.mu.RLock()
-		if userIdx, ok := s.index[uID]; ok {
-			p := NormalizePath(idOrPath)
-			if id, exists := userIdx[p]; exists {
-				lookupID = id
-				vPath = p
-			}
-		}
-		s.mu.RUnlock()
-	}
+	lookupID, vPath := s.resolveLookup(idOrPath, userID)
 
 	prefixDir, err := s.userDir(userID)
 	if err != nil {
 		return false, err
 	}
 
-	files, err := os.ReadDir(prefixDir)
+	fullPath, err := findArtifact(prefixDir, lookupID)
+	if errors.Is(err, ErrArtifactNotFound) {
+		return false, nil
+	}
 	if err != nil {
-		if os.IsNotExist(err) {
-			return false, nil
-		}
-		return false, fmt.Errorf("failed to read storage directory: %w", err)
+		return false, err
 	}
+	metaPath := fullPath + metaSuffix
 
-	for _, f := range files {
-		if f.IsDir() || strings.HasSuffix(f.Name(), ".json.json") {
-			continue
-		}
-		if strings.HasSuffix(f.Name(), ".json") {
-			artifactName := strings.TrimSuffix(f.Name(), ".json")
-			if _, err := os.Stat(filepath.Join(prefixDir, artifactName)); err == nil {
-				continue
+	// Looked up by ID or filename: the virtual path is in the metadata.
+	if vPath == "" {
+		if metaData, err := os.ReadFile(metaPath); err == nil {
+			var meta ArtifactMetadata
+			if err := json.Unmarshal(metaData, &meta); err == nil {
+				vPath = meta.VirtualPath
 			}
-		}
-
-		parts := strings.SplitN(f.Name(), "_", 2)
-		if len(parts) != 2 {
-			continue
-		}
-
-		isMatch := (parts[0] == lookupID) || (parts[1] == lookupID)
-		if isMatch {
-			fullPath := filepath.Join(prefixDir, f.Name())
-			metaPath := fullPath + ".json"
-
-			// If we didn't have the path yet (looked up by ID), try to find it in meta
-			if vPath == "" {
-				if metaData, err := os.ReadFile(metaPath); err == nil {
-					var meta ArtifactMetadata
-					if err := json.Unmarshal(metaData, &meta); err == nil {
-						vPath = meta.VirtualPath
-					}
-				}
-			}
-
-			_ = os.Remove(fullPath)
-			_ = os.Remove(metaPath)
-
-			// Update index if we found a path
-			if vPath != "" {
-				s.mu.Lock()
-				if userIdx, ok := s.index[uID]; ok {
-					delete(userIdx, vPath)
-				}
-				s.mu.Unlock()
-			}
-
-			return true, nil
 		}
 	}
 
-	return false, nil
+	_ = os.Remove(fullPath)
+	_ = os.Remove(metaPath)
+
+	if vPath != "" {
+		s.mu.Lock()
+		delete(s.index[userID], vPath)
+		s.mu.Unlock()
+	}
+
+	return true, nil
 }
 
 // Cleanup performs a recursive walk of the BaseDir and removes any artifacts
 // whose expiration time (ExpiresAt) has passed.
 func (s *Store) Cleanup() {
 	_ = filepath.Walk(s.BaseDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() || !strings.HasSuffix(path, ".json") {
+		if err != nil || info.IsDir() || !isMetaFile(filepath.Dir(path), info.Name()) {
 			return nil
 		}
 
@@ -512,7 +473,7 @@ func (s *Store) Cleanup() {
 		var meta ArtifactMetadata
 		if err := json.Unmarshal(data, &meta); err == nil {
 			if time.Now().After(meta.ExpiresAt) {
-				_ = os.Remove(strings.TrimSuffix(path, ".json"))
+				_ = os.Remove(strings.TrimSuffix(path, metaSuffix))
 				_ = os.Remove(path)
 			}
 		}

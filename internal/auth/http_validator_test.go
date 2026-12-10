@@ -189,3 +189,53 @@ func TestHTTPTokenValidator_CacheExpiration(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int32(2), atomic.LoadInt32(&callCount))
 }
+
+// A UserInfo endpoint that does not list the required service must not grant
+// access: a user without app_metadata.services is any signed-up user.
+func TestHTTPTokenValidator_JSONModeRequiresService(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        string
+		serviceName string
+		wantErr     error
+	}{
+		{"no app_metadata", `{"id":"u1","email":"a@example.com"}`, "mlcartifact", ErrForbidden},
+		{"empty services", `{"id":"u1","app_metadata":{"services":[]}}`, "mlcartifact", ErrForbidden},
+		{"service listed", `{"id":"u1","app_metadata":{"services":["MLCArtifact"]}}`, "mlcartifact", nil},
+		{"check disabled", `{"id":"u1"}`, "", nil},
+		{"no user id", `{"email":"a@example.com","app_metadata":{"services":["mlcartifact"]}}`, "mlcartifact", ErrUnauthenticated},
+		{"empty body", ``, "", ErrUnauthenticated},
+		{"not json", `<html>ok</html>`, "", ErrUnauthenticated},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer srv.Close()
+
+			v := NewHTTPTokenValidator(HTTPValidatorConfig{Endpoint: srv.URL, ServiceName: tt.serviceName})
+			id, err := v.ValidateToken(context.Background(), "some-token")
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "u1", id.UserID)
+		})
+	}
+}
+
+// A forward-auth endpoint decides on service access itself; its identity
+// headers are enough even when a service name is configured.
+func TestHTTPTokenValidator_HeaderModeSkipsServiceList(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-User-ID", "usr_1")
+	}))
+	defer srv.Close()
+
+	v := NewHTTPTokenValidator(HTTPValidatorConfig{Endpoint: srv.URL, ServiceName: "mlcartifact"})
+	id, err := v.ValidateToken(context.Background(), "some-token")
+	require.NoError(t, err)
+	assert.Equal(t, "usr_1", id.UserID)
+}

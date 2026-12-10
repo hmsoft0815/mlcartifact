@@ -1,5 +1,5 @@
 # Build stage
-FROM golang:1.25-alpine AS builder
+FROM golang:1.27-alpine AS builder
 
 WORKDIR /app
 
@@ -14,11 +14,11 @@ RUN go mod download
 COPY . .
 
 # Build the application
-# We use -ldflags to inject the version if possible, otherwise it defaults to "dev"
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags "-X main.version=$(git describe --tags --always --dirty 2>/dev/null || echo 'dev')" -o artifact-server ./cmd/server
+# The version comes from the VERSION file (.git is not part of the build context)
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags "-X main.version=$(cat VERSION 2>/dev/null || echo 'dev')" -o artifact-server ./cmd/artifact-server
 
 # Final stage
-FROM alpine:3.21
+FROM alpine:3.23
 
 WORKDIR /app
 
@@ -36,7 +36,7 @@ USER mlc
 # Expose ports: 8080 for SSE/MCP, 9590 for gRPC/Connect
 EXPOSE 8080 9590
 
-# Default command runs in SSE mode
-# Use -addr :8080 to enable SSE, and -data-dir /app/data for persistence
+# Listens on all interfaces of the container, so the server refuses to start
+# without authentication: set ARTIFACT_GRPC_TOKEN or ARTIFACT_AUTH_ENDPOINT.
 ENTRYPOINT ["./artifact-server"]
-CMD ["-addr", ":8080", "-grpc-addr", ":9590", "-data-dir", "/app/data"]
+CMD ["-addr", "0.0.0.0:8080", "-grpc-addr", "0.0.0.0:9590", "-data-dir", "/app/data"]
